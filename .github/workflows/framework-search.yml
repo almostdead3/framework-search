@@ -129,13 +129,35 @@ jobs:
           [ -d java_out ] && dirs+=(java_out)
           [ -d extracted ] && dirs+=(extracted)
 
-          echo "Search term: $SEARCH_TERM" | tee -a results/summary.txt
+          echo "Search term(s): $SEARCH_TERM" | tee -a results/summary.txt
+
+          # Diagnostics: confirm the decompile actually produced files
+          echo "smali files: $(find smali_out -name '*.smali' 2>/dev/null | wc -l)" | tee -a results/summary.txt
+          echo "java files:  $(find java_out -name '*.java' 2>/dev/null | wc -l)" | tee -a results/summary.txt
+
+          # Split comma-separated terms into multiple -e patterns (any term matches)
+          args=()
+          IFS=',' read -ra TERMS <<< "$SEARCH_TERM"
+          for t in "${TERMS[@]}"; do
+            t=$(echo "$t" | xargs)   # trim whitespace
+            [ -n "$t" ] && args+=(-e "$t")
+          done
 
           # Matches with 2 lines of context
-          rg -n -i -F -C 2 --no-heading -- "$SEARCH_TERM" "${dirs[@]}" > results/matches.txt || true
+          rg -n -i -F -C 2 --no-heading "${args[@]}" "${dirs[@]}" > results/matches.txt || true
 
-          # List of matching files
-          rg -l -i -F -- "$SEARCH_TERM" "${dirs[@]}" > results/matching_files.txt || true
+          # List of files whose contents match
+          rg -l -i -F "${args[@]}" "${dirs[@]}" > results/matching_files.txt || true
+
+          # Files whose path/name matches any term (smali/java class names)
+          : > results/matching_paths.txt
+          for t in "${TERMS[@]}"; do
+            t=$(echo "$t" | xargs)
+            [ -n "$t" ] && find "${dirs[@]}" -ipath "*${t}*" -type f >> results/matching_paths.txt || true
+          done
+          sort -u -o results/matching_paths.txt results/matching_paths.txt
+          cat results/matching_paths.txt >> results/matching_files.txt
+          sort -u -o results/matching_files.txt results/matching_files.txt
 
           count=$(wc -l < results/matching_files.txt)
           echo "Matching files: $count" | tee -a results/summary.txt
