@@ -1,0 +1,167 @@
+name: Framework Decompile & Search
+
+on:
+  workflow_dispatch:
+    inputs:
+      search_term:
+        description: "Word/string to search for (fixed string, case-insensitive)"
+        required: true
+        type: string
+      download_url:
+        description: "Direct link to framework.jar (leave empty to use GitHub Releases)"
+        required: false
+        default: ""
+        type: string
+      release_repo:
+        description: "owner/repo to fetch release from (empty = this repo)"
+        required: false
+        default: ""
+        type: string
+      release_tag:
+        description: "Release tag (empty = latest)"
+        required: false
+        default: ""
+        type: string
+      asset_name:
+        description: "Asset name in the release"
+        required: false
+        default: "framework.jar"
+        type: string
+      mode:
+        description: "What to decompile"
+        required: true
+        default: "both"
+        type: choice
+        options:
+          - both
+          - smali
+          - java
+      upload_full:
+        description: "Also upload the full decompiled output (can be large)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  search:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SEARCH_TERM: ${{ inputs.search_term }}
+      DOWNLOAD_URL: ${{ inputs.download_url }}
+      RELEASE_REPO: ${{ inputs.release_repo != '' && inputs.release_repo || github.repository }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      ASSET_NAME: ${{ inputs.asset_name }}
+      MODE: ${{ inputs.mode }}
+    steps:
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install tools (baksmali, unzip)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq smali unzip ripgrep || sudo apt-get install -y -qq unzip ripgrep
+          which baksmali || echo "baksmali not available from apt"
+
+      - name: Get framework.jar
+        run: |
+          mkdir -p work && cd work
+          if [ -n "$DOWNLOAD_URL" ]; then
+            echo "Downloading from provided link"
+            curl -fL --retry 3 -o framework.jar "$DOWNLOAD_URL"
+          else
+            echo "Downloading '$ASSET_NAME' from releases of $RELEASE_REPO (${RELEASE_TAG:-latest})"
+            if [ -n "$RELEASE_TAG" ]; then
+              gh release download "$RELEASE_TAG" -R "$RELEASE_REPO" -p "$ASSET_NAME" -O framework.jar
+            else
+              gh release download -R "$RELEASE_REPO" -p "$ASSET_NAME" -O framework.jar
+            fi
+          fi
+          ls -lh framework.jar
+          file framework.jar || true
+
+      - name: Extract jar
+        run: |
+          cd work
+          mkdir -p extracted
+          unzip -q -o framework.jar -d extracted
+          echo "Dex files:"
+          find extracted -maxdepth 1 -name '*.dex' -printf '%f\n' | sort
+
+      - name: Decompile to smali
+        if: ${{ inputs.mode == 'smali' || inputs.mode == 'both' }}
+        continue-on-error: true
+        run: |
+          cd work
+          mkdir -p smali_out
+          for dex in extracted/classes*.dex; do
+            [ -e "$dex" ] || continue
+            name=$(basename "$dex" .dex)
+            echo "baksmali: $name"
+            baksmali d "$dex" -o "smali_out/$name" || echo "baksmali failed for $name"
+          done
+
+      - name: Decompile to Java (jadx)
+        if: ${{ inputs.mode == 'java' || inputs.mode == 'both' }}
+        continue-on-error: true
+        run: |
+          cd work
+          gh release download -R skylot/jadx -p 'jadx-[0-9]*.zip' -O jadx.zip
+          unzip -q jadx.zip -d jadx
+          mkdir -p java_out
+          # --no-res: skip resources; errors on single classes are tolerated
+          ./jadx/bin/jadx --no-res --show-bad-code -j 2 -d java_out framework.jar || true
+
+      - name: Search for term
+        run: |
+          cd work
+          mkdir -p results/files
+          : > results/matches.txt
+          dirs=()
+          [ -d smali_out ] && dirs+=(smali_out)
+          [ -d java_out ] && dirs+=(java_out)
+          [ -d extracted ] && dirs+=(extracted)
+
+          echo "Search term: $SEARCH_TERM" | tee -a results/summary.txt
+
+          # Matches with 2 lines of context
+          rg -n -i -F -C 2 --no-heading -- "$SEARCH_TERM" "${dirs[@]}" > results/matches.txt || true
+
+          # List of matching files
+          rg -l -i -F -- "$SEARCH_TERM" "${dirs[@]}" > results/matching_files.txt || true
+
+          count=$(wc -l < results/matching_files.txt)
+          echo "Matching files: $count" | tee -a results/summary.txt
+
+          # Copy matching files (preserving paths), capped to avoid huge uploads
+          head -n 5000 results/matching_files.txt | while IFS= read -r f; do
+            mkdir -p "results/files/$(dirname "$f")"
+            cp "$f" "results/files/$f"
+          done
+
+          du -sh results | tee -a results/summary.txt
+
+      - name: Upload search results
+        uses: actions/upload-artifact@v4
+        with:
+          name: search-results
+          path: work/results
+          if-no-files-found: warn
+
+      - name: Upload full decompiled output
+        if: ${{ inputs.upload_full }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: full-decompiled
+          path: |
+            work/smali_out
+            work/java_out
+          if-no-files-found: ignore
+          compression-level: 6
